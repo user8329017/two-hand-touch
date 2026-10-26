@@ -249,3 +249,29 @@ summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 60
 .tag.final { background: color-mix(in srgb, var(--text) 12%, transparent); color: var(--text); font-weight: 700; }
 .tag.live { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); font-weight: 700; }
 .muted-proj { color: var(--muted); }
+
+/* Power rank history (bump chart) */
+.chart-card { position: relative; padding: 14px 10px; }
+.bump svg { display: block; overflow: visible; }
+.bump-grid line { stroke: var(--line); stroke-width: 1; }
+.bump-axis { fill: var(--muted); font-size: 11px; font-family: var(--font-body); font-variant-numeric: tabular-nums; }
+.bump-cross { stroke: var(--muted); stroke-width: 1; }
+.bump-line { fill: none; stroke: color-mix(in srgb, var(--muted) 45%, transparent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.bump-dot { fill: color-mix(in srgb, var(--muted) 55%, var(--card)); stroke: var(--card); stroke-width: 2; }
+.bump-label { fill: var(--muted); font-size: 12px; font-family: var(--font-body); }
+.bump-team.focus .bump-line { stroke: var(--text); stroke-width: 3; }
+.bump-team.focus .bump-dot { fill: var(--text); }
+.bump-team.mine .bump-line { stroke: var(--accent); stroke-width: 3; }
+.bump-team.mine .bump-dot { fill: var(--accent); }
+.bump-team.mine .bump-label, .bump-team.focus .bump-label { fill: var(--text); font-weight: 700; }
+.has-focus .bump-team:not(.focus):not(.mine) { opacity: .35; }
+.bump-tip { position: absolute; z-index: 5; min-width: 220px; max-width: 280px; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius-sm); box-shadow: 0 6px 18px rgba(16, 24, 40, .14); padding: 8px 10px; font-size: 12px; pointer-events: none; }
+.bump-tip-head { color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+.bump-tip-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) 32px; gap: 6px; padding: 1px 0; color: var(--muted); }
+.bump-tip-row b { color: var(--text); font-variant-numeric: tabular-nums; }
+.bump-tip-row span:nth-child(2) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bump-tip-row .mv { text-align: right; font-weight: 600; }
+.bump-tip-row.focus, .bump-tip-row.mine { color: var(--text); font-weight: 600; }
+.table-view { margin-top: 12px; }
+.bump-tip.docked { position: static; max-width: none; box-shadow: none; margin-top: 8px; }

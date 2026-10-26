@@ -1,5 +1,6 @@
 // Loads everything about a league and normalizes it into one model object.
 import { api, avatarUrl } from './api.js';
+import { defenseProjection } from './defense.js';
 
 // Which player positions can fill each Sleeper roster slot.
 export const SLOT_ELIGIBILITY = {
@@ -77,7 +78,14 @@ export async function loadLeague(leagueId, onProgress = () => {}) {
 
   // The week being played right now (games may have started even though Sleeper hasn't finalized it).
   const liveWeek = inSeason && state.season_type === 'regular' && state.week === futureWeeks[0] ? state.week : null;
-  const gameStatus = liveWeek ? await loadGameStatus(season, liveWeek, schedule) : {};
+  const [gameStatus, liveDefStats] = liveWeek
+    ? await Promise.all([
+      loadGameStatus(season, liveWeek, schedule),
+      positions.includes('DEF')
+        ? api.weekStats(season, liveWeek, ['DEF']).then(rows => Object.fromEntries(rows.map(r => [r.player_id, r.stats || {}]))).catch(() => ({}))
+        : {},
+    ])
+    : [{}, {}];
   onProgress(`Fetching player projections for ${futureWeeks.length} upcoming weeks…`);
   const projPositions = positions.flatMap(p => p === 'DB' ? ['DB', 'CB', 'S'] : p === 'DL' ? ['DL', 'DE', 'DT'] : [p]);
   let done = 0;
@@ -89,6 +97,7 @@ export async function loadLeague(leagueId, onProgress = () => {}) {
 
   const players = {}; // id -> {id, name, pos, team, injury}
   const proj = {};    // week -> { playerId -> fantasy points in THIS league's scoring }
+  const defProjStats = {}; // live week only: defense id -> projected stat line (for in-game estimates)
   futureWeeks.forEach((w, i) => {
     const byPlayer = (proj[w] = {});
     const playing = teamsPlaying[w];
@@ -98,7 +107,11 @@ export async function loadLeague(leagueId, onProgress = () => {}) {
       if (!players[id]) players[id] = toPlayer(id, p, row.team);
       const team = row.team || p.team;
       const onBye = playing && team && !playing.has(team);
-      byPlayer[id] = onBye ? 0 : scoreStats(row.stats || {}, league.scoring_settings, players[id].pos);
+      const isDef = players[id].pos === 'DEF';
+      if (isDef && w === liveWeek) defProjStats[id] = row.stats || {};
+      byPlayer[id] = onBye ? 0 : isDef
+        ? defenseProjection(row.stats || {}, league.scoring_settings)
+        : scoreStats(row.stats || {}, league.scoring_settings, players[id].pos);
     }
   });
 
@@ -112,9 +125,22 @@ export async function loadLeague(leagueId, onProgress = () => {}) {
     missing.forEach((id, i) => { players[id] = toPlayer(id, found[i] || {}, found[i]?.team); });
   }
 
+  // Which weeks each traded player actually suited up (trade grades ignore starts where he didn't).
+  const tradedIds = [...new Set(trades.flatMap(t => Object.keys(t.adds || {})))];
+  const activeWeeks = {};
+  await Promise.all(tradedIds.map(async id => {
+    if (players[id]?.pos === 'DEF') return; // a defense plays every week its team has a game
+    try {
+      const log = await api.playerWeeks(id, season);
+      activeWeeks[id] = new Set(Object.entries(log || {})
+        .filter(([, g]) => (g?.stats?.gms_active ?? g?.stats?.gp ?? 0) > 0)
+        .map(([w]) => +w));
+    } catch { /* unknown: count every start, as before */ }
+  }));
+
   return {
-    leagueId, league, state, season, startWeek, regEnd, lastScored, futureWeeks,
-    slots, positions, teams, teamById, matchups, trades, players, proj, teamsPlaying, liveWeek, gameStatus,
+    leagueId, league, state, activeWeeks, season, startWeek, regEnd, lastScored, futureWeeks,
+    slots, positions, teams, teamById, matchups, trades, players, proj, teamsPlaying, liveWeek, gameStatus, liveDefStats, defProjStats,
     scoring: league.scoring_settings,
     playoffTeams: s.playoff_teams || 0,
     medianGame: s.league_average_match === 1,

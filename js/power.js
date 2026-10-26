@@ -4,7 +4,9 @@ import { gamesForWeek } from './sim.js';
 
 export const POWER_WEIGHTS = { allPlay: 0.35, avgPts: 0.2, recent: 0.2, outlook: 0.25 };
 
-export function powerRankings(m, scores, simResults, asOfWeek = m.lastScored) {
+// withOutlook: include rest-of-season projections. Only today's projections exist, so past weeks
+// (in the history chart and the movement arrows) are ranked on performance alone.
+export function powerRankings(m, scores, simResults, asOfWeek = m.lastScored, { withOutlook = true } = {}) {
   const weeks = range(m.startWeek, asOfWeek).filter(w => scores[w]);
   if (!weeks.length) return [];
   const sim = Object.fromEntries(simResults.map(r => [r.rid, r]));
@@ -50,10 +52,12 @@ export function powerRankings(m, scores, simResults, asOfWeek = m.lastScored) {
     };
   });
 
+  const weights = withOutlook ? POWER_WEIGHTS
+    : Object.fromEntries(Object.entries(POWER_WEIGHTS).filter(([k]) => k !== 'outlook'));
   const z = {};
-  for (const k of Object.keys(POWER_WEIGHTS)) z[k] = zscores(rows.map(r => r[k]));
+  for (const k of Object.keys(weights)) z[k] = zscores(rows.map(r => r[k]));
   rows.forEach((r, i) => {
-    r.score = Object.entries(POWER_WEIGHTS).reduce((s, [k, wt]) => s + wt * z[k][i], 0);
+    r.score = Object.entries(weights).reduce((s, [k, wt]) => s + wt * z[k][i], 0);
   });
   // Map to a friendly 0–100 scale.
   const lo = Math.min(...rows.map(r => r.score)), hi = Math.max(...rows.map(r => r.score));
@@ -61,6 +65,38 @@ export function powerRankings(m, scores, simResults, asOfWeek = m.lastScored) {
   rows.sort((a, b) => b.score - a.score);
   rows.forEach((r, i) => { r.rank = i + 1; });
   return rows;
+}
+
+// Each team's power rank and standings place after every completed week.
+export function rankHistory(m, scores, simResults) {
+  const weeks = range(m.startWeek, m.lastScored).filter(w => scores[w]);
+  const power = {}, standings = {};
+  for (const w of weeks) {
+    const rows = powerRankings(m, scores, simResults, w, { withOutlook: w === m.lastScored });
+    power[w] = Object.fromEntries(rows.map(r => [r.rid, r.rank]));
+    standings[w] = standingsAsOf(m, scores, w);
+  }
+  return { weeks, power, standings };
+}
+
+// Standings place through week w: wins (ties = ½, plus median-game wins if the league has them), then points for.
+function standingsAsOf(m, scores, asOf) {
+  const wins = Object.fromEntries(m.teams.map(t => [t.rid, 0]));
+  const pf = Object.fromEntries(m.teams.map(t => [t.rid, 0]));
+  for (const w of range(m.startWeek, asOf).filter(w => scores[w])) {
+    for (const g of gamesForWeek(m, w)) {
+      if (g.a.pts === g.b.pts) { wins[g.a.rid] += 0.5; wins[g.b.rid] += 0.5; }
+      else wins[g.a.pts > g.b.pts ? g.a.rid : g.b.rid] += 1;
+    }
+    const pts = m.teams.map(t => scores[w][t.rid] ?? 0);
+    if (m.medianGame) {
+      const cut = [...pts].sort((a, b) => b - a)[Math.floor(pts.length / 2) - 1];
+      m.teams.forEach((t, i) => { if (pts[i] >= cut) wins[t.rid] += 1; });
+    }
+    m.teams.forEach((t, i) => { pf[t.rid] += pts[i]; });
+  }
+  const order = [...m.teams].sort((a, b) => (wins[b.rid] - wins[a.rid]) || (pf[b.rid] - pf[a.rid]));
+  return Object.fromEntries(order.map((t, i) => [t.rid, i + 1]));
 }
 
 // Little auto-written blurbs so each team gets some trash talk.

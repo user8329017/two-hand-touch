@@ -18,10 +18,12 @@ export function gradeTrades(m, projections) {
       for (const [pid, to] of adds) {
         if (to !== rid) continue;
         const p = m.players[pid] || { name: `Player ${pid}`, pos: '?' };
-        let realized = 0, starts = 0, rawPts = 0;
+        let realized = 0, starts = 0, rawPts = 0, dnp = 0;
         for (const w of range(t.leg, m.lastScored)) {
           const row = (m.matchups[w] || []).find(r => r.roster_id === rid);
           if (row?.starters?.includes(pid)) {
+            // Grade the player, not the lineup call: skip starts where he didn't suit up (inactive, injured, bye).
+            if (!playedIn(m, pid, p, w)) { dnp++; continue; }
             const pts = row.players_points?.[pid] ?? 0;
             rawPts += pts; starts++;
             realized += pts - (replPast[p.pos] ?? 0);
@@ -34,7 +36,7 @@ export function gradeTrades(m, projections) {
             future += Math.max(0, (m.proj[w]?.[pid] ?? 0) - (replFuture[w][p.pos] ?? 0));
           }
         }
-        assets.push({ kind: 'player', pid, from: t.drops?.[pid], name: p.name, pos: p.pos, team: p.team, starts, rawPts, realized, future, stillHere, value: realized + future });
+        assets.push({ kind: 'player', pid, from: t.drops?.[pid], name: p.name, pos: p.pos, team: p.team, starts, dnp, rawPts, realized, future, stillHere, value: realized + future });
       }
       for (const pk of t.draft_picks || []) {
         if (pk.owner_id !== rid) continue;
@@ -65,6 +67,12 @@ export function gradeTrades(m, projections) {
     const lopsided = winner.share >= 0.555; // B+ or better for the top side
     return { tx: t, week: t.leg, created: t.created, sides, winner: lopsided ? winner.rid : null, replPast };
   });
+}
+
+function playedIn(m, pid, p, w) {
+  if (p.pos === 'DEF') return m.teamsPlaying[w]?.has(p.team) ?? true;
+  const weeks = m.activeWeeks?.[pid];
+  return weeks ? weeks.has(w) : true;
 }
 
 const SCALE = [[0.70, 'A+'], [0.64, 'A'], [0.59, 'A-'], [0.555, 'B+'], [0.52, 'B'], [0.49, 'B-'],

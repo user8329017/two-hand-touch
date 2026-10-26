@@ -32,6 +32,12 @@ export const api = {
   // ESPN's public scoreboard: kickoff times plus live quarter/clock (Sleeper's schedule has no clock).
   espnScoreboard: (season, week) =>
     get(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week=${week}&dates=${season}`),
+  // One week's stats; updates live during games.
+  weekStats: (season, week, positions) =>
+    get(`${ROOT}/stats/nfl/${season}/${week}?season_type=regular&${positions.map(p => `position[]=${p}`).join('&')}`),
+  // One player's game log for a season, keyed by week.
+  playerWeeks: (id, season) =>
+    get(`https://api.sleeper.com/stats/nfl/player/${id}?season_type=regular&season=${season}&grouping=week`),
   drafts: (leagueId) => get(`${V1}/league/${leagueId}/drafts`),
   draftPicks: (draftId) => get(`${V1}/draft/${draftId}/picks`),
   // Season-long totals (stats) and season projections (which carry consensus ADP).

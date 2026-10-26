@@ -1,7 +1,7 @@
 import { loadLeague, range, SLOT_LABEL } from './data.js';
 import { buildProjections } from './projections.js';
 import { pastScores, weeklySD, simulate, gamesForWeek, winProb, teamSD } from './sim.js';
-import { powerRankings, blurb, POWER_WEIGHTS } from './power.js';
+import { powerRankings, blurb, rankHistory, POWER_WEIGHTS } from './power.js';
 import { gradeTrades } from './trades.js';
 import { weeklyAwards, awardTotals, awardOdds, TOP_JERRY_PRIZE } from './awards.js';
 import { loadDraft, gradeDraft, DRAFT_SCALE } from './draft.js';
@@ -48,11 +48,12 @@ async function start(leagueId) {
   const sd = weeklySD(M, scores);
   const sim = simulate(M, projections, sd);
   const power = powerRankings(M, scores, sim);
-  const prevPower = M.lastScored - 1 >= M.startWeek ? powerRankings(M, scores, sim, M.lastScored - 1) : [];
+  const prevPower = M.lastScored - 1 >= M.startWeek ? powerRankings(M, scores, sim, M.lastScored - 1, { withOutlook: false }) : [];
+  const history = rankHistory(M, scores, sim);
   const trades = gradeTrades(M, projections);
   const awards = weeklyAwards(M, scores);
   const awardWeek = M.futureWeeks[0];
-  ctx = { projections, scores, sd, sim, power, prevPower, trades, awards, awardWeek,
+  ctx = { projections, scores, sd, sim, power, prevPower, history, trades, awards, awardWeek,
     awardTotals: awardTotals(M, awards),
     awardOdds: awardWeek ? awardOdds(M, projections, sd, awardWeek) : [] };
   matchupWeek = M.futureWeeks[0] ?? M.lastScored;
@@ -190,7 +191,9 @@ function futureCard(g) {
     : x.status === 'live' ? `<span class="tag live">LIVE ${esc(x.gameLabel)}</span>`
     : x.gameLabel ? `<span class="tag">${esc(x.gameLabel)}</span>` : '';
   const ptsCell = (x) => x.status === 'live'
-    ? `<span class="num" title="${f1(x.scored)} so far + ${f1(x.toPlay)} projected still to play">${f1(x.scored)} → ${f1(x.pts)}</span>`
+    ? `<span class="num" title="${x.pos === 'DEF'
+      ? `${f1(x.scored)} on Sleeper right now. Estimate uses stats so far, the rest of the projection, and the likely final points-allowed bracket`
+      : `${f1(x.scored)} so far + ${f1(x.toPlay)} projected still to play`}">${f1(x.scored)} → ${f1(x.pts)}</span>`
     : `<span class="num ${x.gameLabel && !x.locked ? 'muted-proj' : ''}">${f1(x.pts)}</span>`;
   const lineup = (l) => `<ol>${l.lineup.map(x => `<li class="${x.waiver ? 'waiver' : ''}">
       <span class="slot">${esc(slotLabel(x.slot))}</span>
@@ -248,7 +251,157 @@ function viewPower() {
         </div>
         <div class="rating">${r.rating}<small>rating</small></div>
       </div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>
+    ${shiftSection()}`;
+  wireShiftSection();
+}
+
+// ---------- How the league has shifted (bump chart) ----------
+let shiftMode = 'power'; // 'power' | 'standings'
+
+function shiftSection() {
+  const H = ctx.history;
+  if (H.weeks.length < 2) return '';
+  const ranks = H[shiftMode];
+  const last = H.weeks[H.weeks.length - 1];
+  const order = [...M.teams].sort((a, b) => ranks[last][a.rid] - ranks[last][b.rid]);
+  return `
+    <div class="board-head">
+      <h3 class="sub-h">How the league has shifted</h3>
+      <div class="seg" id="shift-seg">
+        <button data-mode="power" class="${shiftMode === 'power' ? 'active' : ''}">Power rank</button>
+        <button data-mode="standings" class="${shiftMode === 'standings' ? 'active' : ''}">Standings</button>
+      </div>
+    </div>
+    <p class="explain">${shiftMode === 'power'
+      ? `Power rank after each week. Earlier weeks are ranked on performance only (all-play, scoring, last 3 weeks), since only today's projections exist; week ${last} also includes rest-of-season projections.`
+      : 'Standings place after each week: record first, then points for.'}
+      Hover to see the whole league for any week. Your team (set with “Highlight my team”) stays highlighted.</p>
+    <div class="card chart-card">
+      <div id="bump" class="bump"></div>
+      <div id="bump-tip" class="bump-tip" hidden></div>
+    </div>
+    <details class="table-view"><summary>Show as a table</summary>
+      <div class="table-wrap" style="margin-top:10px"><table>
+        <thead><tr><th>Team</th>${H.weeks.map(w => `<th>Wk ${w}</th>`).join('')}</tr></thead>
+        <tbody>${order.map(t => `<tr class="${t.rid === myRid() ? 'mine' : ''}"><td>${teamChip(t.rid, false)}</td>
+          ${H.weeks.map(w => `<td class="num">${ranks[w][t.rid]}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+    </details>`;
+}
+
+function wireShiftSection() {
+  const seg = document.getElementById('shift-seg');
+  if (!seg) return;
+  seg.querySelectorAll('button').forEach(b => b.onclick = () => { shiftMode = b.dataset.mode; viewPower(); });
+  drawBump();
+}
+
+window.addEventListener('resize', () => { if (document.getElementById('bump')) drawBump(); });
+
+function drawBump() {
+  const host = document.getElementById('bump');
+  const tip = document.getElementById('bump-tip');
+  if (!host) return;
+  const H = ctx.history, ranks = H[shiftMode], weeks = H.weeks, N = M.teams.length;
+  const W = host.clientWidth;
+  const narrow = W < 520;
+  const labelW = Math.min(180, Math.round(W * (narrow ? 0.36 : 0.26)));
+  const padL = 28, padR = 10, padT = 14, padB = 30, rowH = narrow ? 26 : 32;
+  const plotW = W - padL - labelW - padR;
+  const height = padT + rowH * (N - 1) + padB;
+  const x = (i) => padL + (weeks.length === 1 ? plotW / 2 : (i * plotW) / (weeks.length - 1));
+  const y = (r) => padT + (r - 1) * rowH;
+  const mine = myRid();
+  const maxChars = Math.floor((labelW - 12) / 7);
+  const clip = (s) => s.length > maxChars ? s.slice(0, maxChars - 1) + '…' : s;
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, parent) => {
+    const e = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    parent.appendChild(e);
+    return e;
+  };
+
+  host.textContent = '';
+  const svg = el('svg', { width: W, height, viewBox: `0 0 ${W} ${height}`, role: 'img',
+    'aria-label': `${shiftMode === 'power' ? 'Power rank' : 'Standings place'} by week for each team` }, host);
+  // Recessive grid + axes.
+  const grid = el('g', { class: 'bump-grid' }, svg);
+  for (let r = 1; r <= N; r++) {
+    el('line', { x1: padL, x2: padL + plotW, y1: y(r), y2: y(r) }, grid);
+    el('text', { x: padL - 10, y: y(r) + 4, 'text-anchor': 'end', class: 'bump-axis' }, grid).textContent = r;
+  }
+  const every = Math.ceil(weeks.length / Math.max(1, Math.floor(plotW / 44)));
+  weeks.forEach((w, i) => {
+    if (i % every && i !== weeks.length - 1) return;
+    el('text', { x: x(i), y: height - 8, 'text-anchor': 'middle', class: 'bump-axis' }, grid).textContent = `Wk ${w}`;
+  });
+  const cross = el('line', { x1: 0, x2: 0, y1: padT - 8, y2: y(N) + 8, class: 'bump-cross', visibility: 'hidden' }, svg);
+
+  // One line per team; emphasized teams are drawn last so they sit on top.
+  const lines = el('g', {}, svg);
+  const nodes = {};
+  const teams = [...M.teams].sort((a, b) => (a.rid === mine) - (b.rid === mine));
+  for (const t of teams) {
+    const g = el('g', { class: `bump-team${t.rid === mine ? ' mine' : ''}`, 'data-rid': t.rid }, lines);
+    el('path', { d: weeks.map((w, i) => `${i ? 'L' : 'M'}${x(i)},${y(ranks[w][t.rid])}`).join(' '), class: 'bump-line' }, g);
+    weeks.forEach((w, i) => el('circle', { cx: x(i), cy: y(ranks[w][t.rid]), r: 4, class: 'bump-dot' }, g));
+    const lastRank = ranks[weeks[weeks.length - 1]][t.rid];
+    el('text', { x: x(weeks.length - 1) + 10, y: y(lastRank) + 4, class: 'bump-label' }, g).textContent = clip(t.name);
+    nodes[t.rid] = g;
+  }
+
+  const setFocus = (rid) => {
+    svg.classList.toggle('has-focus', rid != null);
+    for (const [r, g] of Object.entries(nodes)) {
+      g.classList.toggle('focus', +r === rid);
+      if (+r === rid) lines.appendChild(g); // bring to front
+    }
+  };
+
+  // Pointer layer: snap to the nearest week (crosshair) and the team at the nearest rank.
+  const hit = el('rect', { x: 0, y: 0, width: W, height, fill: 'transparent' }, svg);
+  const show = (evt) => {
+    const box = svg.getBoundingClientRect();
+    const px = evt.clientX - box.left, py = evt.clientY - box.top;
+    const i = Math.max(0, Math.min(weeks.length - 1, Math.round(((px - padL) / plotW) * (weeks.length - 1))));
+    const rank = Math.max(1, Math.min(N, Math.round((py - padT) / rowH) + 1));
+    const w = weeks[i];
+    const atRank = M.teams.find(t => ranks[w][t.rid] === rank);
+    setFocus(atRank?.rid ?? null);
+    cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+
+    // Tooltip: every team at this week, value first, with movement from the week before.
+    tip.textContent = '';
+    const head = document.createElement('div'); head.className = 'bump-tip-head';
+    head.textContent = `Week ${w} · ${shiftMode === 'power' ? 'power rank' : 'standings'}`;
+    tip.appendChild(head);
+    const prev = i > 0 ? ranks[weeks[i - 1]] : null;
+    for (const t of [...M.teams].sort((a, b) => ranks[w][a.rid] - ranks[w][b.rid])) {
+      const row = document.createElement('div');
+      row.className = `bump-tip-row${t.rid === atRank?.rid ? ' focus' : ''}${t.rid === mine ? ' mine' : ''}`;
+      const r = document.createElement('b'); r.textContent = ranks[w][t.rid];
+      const nm = document.createElement('span'); nm.textContent = t.name;
+      const mv = document.createElement('span'); mv.className = 'mv';
+      const d = prev ? prev[t.rid] - ranks[w][t.rid] : 0;
+      mv.textContent = !prev ? '' : d > 0 ? `▲${d}` : d < 0 ? `▼${-d}` : '–';
+      mv.classList.add(d > 0 ? 'up' : d < 0 ? 'down' : 'same');
+      row.append(r, nm, mv);
+      tip.appendChild(row);
+    }
+    tip.hidden = false;
+    // On phones the readout docks under the chart instead of covering it.
+    tip.classList.toggle('docked', narrow);
+    if (narrow) return;
+    const card = host.parentElement.getBoundingClientRect();
+    const tx = evt.clientX - card.left, tw = tip.offsetWidth;
+    tip.style.left = `${tx + 16 + tw > card.width ? Math.max(8, tx - tw - 16) : tx + 16}px`;
+    tip.style.top = `${Math.max(8, Math.min(card.height - tip.offsetHeight - 8, evt.clientY - card.top - tip.offsetHeight / 2))}px`;
+  };
+  hit.addEventListener('pointermove', show);
+  hit.addEventListener('pointerdown', show);
+  hit.addEventListener('pointerleave', () => { if (narrow) return; tip.hidden = true; cross.setAttribute('visibility', 'hidden'); setFocus(null); });
 }
 
 // ---------- Trades ----------
@@ -259,7 +412,7 @@ function viewTrades() {
     <div class="section-head"><div>
       <h2>Trade grades</h2>
       <p>Hindsight grades: what each side has actually gotten (points above a waiver-level replacement, counted only in weeks the player
-      was started) plus what they're projected to get the rest of the regular season if the player is still on the roster.
+      was started and actually played) plus what they're projected to get the rest of the regular season if the player is still on the roster.
       ${dynasty ? '<b>Dynasty note:</b> this only grades value for this season, not long-term value.' : ''}</p>
     </div></div>
     <div class="power">${ctx.trades.length ? ctx.trades.map(tr => `
@@ -275,7 +428,7 @@ function viewTrades() {
             ${s.assets.map(a => `<div class="asset">
               <div class="nm">${esc(a.name)} ${a.pos ? `<span class="tag">${esc(a.pos)} ${esc(a.team || '')}</span>` : ''}</div>
               <div class="det">${a.kind === 'player'
-                ? `${a.starts} start${a.starts === 1 ? '' : 's'}, ${f1(a.rawPts)} pts (${a.realized >= 0 ? '+' : ''}${f1(a.realized)} vs repl.) · ROS ${a.stillHere ? `+${f1(a.future)}` : 'n/a (no longer on roster)'}`
+                ? `${a.starts} start${a.starts === 1 ? '' : 's'}${a.dnp ? ` (+${a.dnp} where he didn't play, not counted)` : ''}, ${f1(a.rawPts)} pts (${a.realized >= 0 ? '+' : ''}${f1(a.realized)} vs repl.) · ROS ${a.stillHere ? `+${f1(a.future)}` : 'n/a (no longer on roster)'}`
                 : esc(a.note || 'Estimated value')}</div>
             </div>`).join('') || '<div class="asset muted">Nothing</div>'}
           </div>`).join('')}</div>
@@ -293,7 +446,7 @@ function tradeMath(tr) {
   const valueCell = (a) => a.value < 0 ? `<span class="muted">${f1(a.value)} → 0</span>` : `<b>${f1(a.value)}</b>`;
   const assetRow = (a, extra = '') => a.kind === 'player'
     ? `<tr><td class="l">${esc(a.name)} <span class="tag">${esc(a.pos)}</span>${extra}</td>
-        <td>${a.starts}</td><td>${f1(a.rawPts)}</td><td>−${f1(a.starts * (tr.replPast[a.pos] ?? 0))}</td>
+        <td>${a.starts}${a.dnp ? `<span class="muted" title="Started but didn't play (inactive, injured or bye). Not counted."> +${a.dnp} DNP</span>` : ''}</td><td>${f1(a.rawPts)}</td><td>−${f1(a.starts * (tr.replPast[a.pos] ?? 0))}</td>
         <td>${sign(a.realized)}</td><td>${a.stillHere ? sign(a.future) : '<span class="muted" title="No longer on this roster">gone</span>'}</td>
         <td>${valueCell(a)}</td></tr>`
     : `<tr><td class="l">${esc(a.name)}${extra}</td><td colspan="5" class="l muted">${a.kind === 'pick' ? 'Fixed value by round' : 'Fixed value per FAAB $'}</td><td>${valueCell(a)}</td></tr>`;
@@ -301,7 +454,8 @@ function tradeMath(tr) {
 
   return `<details class="math"><summary>Show the math</summary>
     <p class="explain">For each player: <b>So far</b> = points scored in weeks his new team started him, minus what a waiver-level
-    player would have scored in those starts (per start: ${replNote}). <b>ROS</b> = projected points above the top-3 free agents at his position
+    player would have scored in those starts (per start: ${replNote}). Starts where he didn't play (inactive, injured or bye)
+    aren't counted, since that's a lineup decision, not the player's value. <b>ROS</b> = projected points above the top-3 free agents at his position
     for each remaining week (a week can't go below 0), counted only if he's still on the roster. Negative totals count as 0.
     Grade = (received + ${tr.sides[0].pad}) ÷ (received + gave up + ${2 * tr.sides[0].pad}).</p>
     ${tr.sides.map(s => `

@@ -1,6 +1,7 @@
 // Weekly lineup projections: best legal lineup from each roster, with waiver-wire fill-ins
 // when a team has nobody healthy/non-bye to start at a slot.
 import { SLOT_ELIGIBILITY } from './data.js';
+import { defenseLive } from './defense.js';
 
 const WAIVER_POOL_SIZE = 3; // average the top N free agents for a fill-in
 
@@ -70,12 +71,18 @@ export function bestLineup(m, team, week, waiverForWeek, row = null) {
       const projected = proj[id] ?? 0;
       const scored = actual[id] ?? 0;
       used.add(id);
+      // Defenses aren't linear in time (they start every game in the best points-allowed bracket),
+      // so they get their own in-game model.
+      const liveDef = p.pos === 'DEF' && g.state === 'in' && m.liveDefStats?.[id] && m.defProjStats?.[id];
+      const estimate = g.state === 'post' ? scored
+        : liveDef ? defenseLive(m.liveDefStats[id], m.defProjStats[id], m.scoring, g.remaining)
+        : scored + projected * g.remaining;
       lineup[i] = {
         slot: m.slots[i], id, name: p.name, pos: p.pos, team: p.team,
         locked: true, status: g.state === 'post' ? 'final' : 'live', gameLabel: g.label,
         scored, projected,
         // Live: points so far plus the share of his projection still to play.
-        pts: g.state === 'post' ? scored : scored + projected * g.remaining,
+        pts: estimate,
         toPlay: g.state === 'post' ? 0 : projected * g.remaining,
       };
     });
