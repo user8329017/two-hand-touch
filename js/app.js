@@ -1,10 +1,11 @@
 import { loadLeague, range, SLOT_LABEL } from './data.js';
 import { buildProjections } from './projections.js';
-import { pastScores, weeklySD, simulate, gamesForWeek, winProb, teamSD } from './sim.js';
+import { pastScores, weeklySD, simulate, gamesForWeek, winProb, teamOutcome } from './sim.js';
 import { powerRankings, blurb, rankHistory, POWER_WEIGHTS } from './power.js';
 import { gradeTrades } from './trades.js';
 import { weeklyAwards, awardTotals, awardOdds, TOP_JERRY_PRIZE } from './awards.js';
 import { loadDraft, gradeDraft, DRAFT_SCALE } from './draft.js';
+import { playoffScenarios, applyPicks, likelySeeds, firstRound, clinchScenarios } from './playoffs.js';
 
 // This site is just for one league.
 const LEAGUE_ID = '1392995163156004864'; // Sandusky's Two Hand Touch League
@@ -23,6 +24,7 @@ let M = null;     // league model
 let ctx = null;   // computed analytics
 let matchupWeek = null;
 let draftMode = 'now'; // color the draft board by 'day' or 'now' value
+let playoffPicks = null; // playoff machine: per game 'a' | 'b' | null
 
 window.addEventListener('hashchange', render);
 start(LEAGUE_ID);
@@ -82,7 +84,7 @@ function render() {
   if (!M) return;
   const tab = (location.hash || '#standings').slice(1);
   $tabs.querySelectorAll('a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
-  const views = { standings: viewStandings, matchups: viewMatchups, power: viewPower, trades: viewTrades, draft: viewDraft, awards: viewAwards };
+  const views = { standings: viewStandings, matchups: viewMatchups, power: viewPower, playoffs: viewPlayoffs, trades: viewTrades, draft: viewDraft, awards: viewAwards };
   (views[tab] || viewStandings)();
 }
 
@@ -183,7 +185,7 @@ function pastCard(g) {
 function futureCard(g) {
   const w = matchupWeek;
   const la = ctx.projections.byWeek[w][g.a.rid], lb = ctx.projections.byWeek[w][g.b.rid];
-  const p = winProb(la.total, lb.total, teamSD(ctx.projections, w, g.a.rid, ctx.sd), teamSD(ctx.projections, w, g.b.rid, ctx.sd));
+  const p = winProb(teamOutcome(ctx.projections, w, g.a.rid, ctx.sd), teamOutcome(ctx.projections, w, g.b.rid, ctx.sd));
   const alerts = [g.a.rid, g.b.rid].flatMap((rid, k) => (k ? lb : la).lineup.filter(x => x.waiver).map(x =>
     `<div class="alert"><b>${esc(M.teamById[rid].name)}</b> has no one to start at ${esc(slotLabel(x.slot))} (${esc(x.reason)}).
      Projected with a waiver pickup: avg of ${x.pool.length ? esc(x.pool.join(', ')) : 'nobody available'} → <b>${f1(x.pts)}</b> pts.</div>`));
@@ -657,4 +659,142 @@ function viewDraft() {
       </details>`).join('')}</div>`;
 
   $app.querySelectorAll('.seg button').forEach(b => b.onclick = () => { draftMode = b.dataset.mode; viewDraft(); });
+}
+
+// ---------- Playoffs ----------
+function viewPlayoffs() {
+  // Heavier simulation, so it only runs the first time someone opens this tab.
+  if (!ctx.playoff) {
+    $app.innerHTML = '<div class="loading"><div class="spinner"></div>Running every playoff scenario…</div>';
+    setTimeout(() => {
+      ctx.playoff = playoffScenarios(M, ctx.projections, ctx.sd);
+      ctx.clinch = clinchScenarios(ctx.playoff);
+      if (location.hash === '#playoffs') viewPlayoffs();
+    }, 30);
+    return;
+  }
+  const sc = ctx.playoff;
+  if (!playoffPicks || playoffPicks.length !== sc.G) playoffPicks = sc.games.map(() => null);
+  const res = applyPicks(sc, playoffPicks);
+  const mine = myRid();
+  const done = !sc.G;
+  const lastWeek = M.futureWeeks.length === 1;
+  const record = (t) => `${t.wins}-${t.losses}${t.ties ? `-${t.ties}` : ''}`;
+
+  const gameRow = (g, gi) => {
+    const pick = playoffPicks[gi];
+    const final = g.final;
+    const side = (k) => {
+      const rid = g[k], p = k === 'a' ? g.pA : 1 - g.pA;
+      return `<button class="pm-team ${pick === k ? 'active' : ''} ${final && p > 0.5 ? 'won' : ''}" data-g="${gi}" data-k="${k}" ${final ? 'disabled' : ''}>
+        ${teamChip(rid, false)}<span class="pm-odds">${final ? (p > 0.5 ? 'WON' : 'LOST') : `${pct(p)} · ${f1(k === 'a' ? g.projA : g.projB)}`}</span></button>`;
+    };
+    return `<div class="pm-game ${g.a === mine || g.b === mine ? 'mine' : ''}">
+      ${side('a')}
+      <button class="pm-sim ${!pick ? 'active' : ''}" data-g="${gi}" data-k="" ${final ? 'disabled' : ''} title="Let the simulation decide">${final ? 'FINAL' : 'sim'}</button>
+      ${side('b')}</div>`;
+  };
+
+  const rows = [...res.teams].sort((a, b) => a.avgSeed - b.avgSeed || b.playoffPct - a.playoffPct);
+  const seeds = likelySeeds(sc, res);
+  const seedOf = Object.fromEntries(seeds.map(s => [s.seed, s]));
+  const seedChip = (n) => {
+    const s = seedOf[n];
+    return s ? `<div class="br-team ${s.rid === mine ? 'mine' : ''}"><span class="br-seed">${n}</span>${teamChip(s.rid, false)}${s.p < 0.995 ? `<span class="muted br-p">${pct(s.p)}</span>` : ''}</div>` : '';
+  };
+  const pairs = firstRound(sc.P, sc.byes);
+
+  $app.innerHTML = `
+    <div class="section-head"><div>
+      <h2>${done ? 'Playoff field' : 'Playoff picture'}</h2>
+      <p>${done ? 'The regular season is over. Here is the final seeding.'
+        : `${lastWeek ? `Week ${sc.week} is the last week of the regular season.` : `${M.futureWeeks.length} weeks left in the regular season.`}
+        Top ${sc.P} make the playoffs${sc.byes ? `, and the top ${sc.byes} get a first-round bye` : ''}. Ties in the standings are broken by points for.
+        Pick winners below to see how the playoff picture changes. Games you leave on <b>sim</b> are played out ${sc.N.toLocaleString()} times using projected lineups${M.liveWeek ? ' and live scores' : ''}.`}</p>
+    </div></div>
+
+    ${done ? '' : `<div class="card pm">
+      <div class="pm-head"><h3>Playoff machine · Week ${sc.week}</h3>
+        <div class="pm-actions"><span class="muted">${playoffPicks.some(Boolean) ? `This scenario: ${res.runs ? pct(res.chance) : '0%'} likely` : 'Pick winners, or leave them to the sim'}</span>
+        <button id="pm-reset" ${playoffPicks.some(Boolean) ? '' : 'disabled'}>Reset</button></div></div>
+      <div class="pm-games">${sc.games.map(gameRow).join('')}</div>
+      <p class="explain">Each button shows that team's chance to win and its projected score.</p>
+    </div>`}
+
+    ${res.runs ? `
+    <div class="table-wrap" style="margin-top:16px"><table>
+      <thead><tr><th>Team</th><th>Record</th><th class="hide-sm">PF</th>${done ? '' : '<th>Proj. wins</th><th class="hide-sm">Proj. PF</th>'}
+        <th>Playoffs</th>${sc.byes ? '<th>Bye</th>' : ''}<th>#1 seed</th><th class="hide-sm">Seed odds</th></tr></thead>
+      <tbody>${rows.map((r, i) => {
+        const t = M.teamById[r.rid];
+        return `<tr class="${i === sc.P ? 'cutline' : ''} ${r.rid === mine ? 'mine' : ''}">
+          <td>${teamChip(r.rid)}</td><td class="num">${record(t)}</td><td class="num hide-sm">${f1(t.pf)}</td>
+          ${done ? '' : `<td class="num"><b>${f1(r.projWins)}</b></td><td class="num hide-sm">${f1(r.projPF)}</td>`}
+          <td class="num pct" style="${heat(r.playoffPct)}">${pct(r.playoffPct)}</td>
+          ${sc.byes ? `<td class="num" style="${heat(r.byePct)}">${pct(r.byePct)}</td>` : ''}
+          <td class="num" style="${heat(r.topPct)}">${pct(r.topPct)}</td>
+          <td class="hide-sm"><div class="seedbar">${r.dist.map((p, k) => `<span title="#${k + 1}: ${pct(p)}" style="opacity:${Math.max(0.06, Math.min(1, p * 2.5)).toFixed(2)}"></span>`).join('')}</div></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>
+
+    <h3 class="sub-h">${done ? 'Bracket' : 'Most likely bracket'}</h3>
+    <div class="bracket">
+      ${sc.byes ? `<div class="card br-col"><div class="award-label">First-round bye</div>${range(1, sc.byes).map(seedChip).join('')}</div>` : ''}
+      ${pairs.map(([x, y]) => `<div class="card br-col"><div class="award-label">${x} vs ${y}</div>${seedChip(x)}${seedChip(y)}</div>`).join('')}
+    </div>
+    ${done ? '' : '<p class="explain">Each seed goes to the team most likely to hold it in this scenario (percent = chance they land exactly there).</p>'}
+    ` : '<p class="alert" style="margin-top:16px">That combination of results never came up in the simulations. Try different picks.</p>'}
+
+    ${done ? '' : `<h3 class="sub-h">Clinching scenarios</h3>
+    <p class="explain" style="margin-top:-6px">Based on who wins this week's games${lastWeek ? '' : ' (with later weeks simulated)'}. “In” means at least 99.5% sure once those results are in;
+      anything else comes down to points for. Click a scenario to load it into the playoff machine.</p>
+    <div class="grid clinch">${clinchCards()}</div>`}`;
+
+  $app.querySelectorAll('.pm-team, .pm-sim').forEach(b => b.onclick = () => {
+    const gi = +b.dataset.g, k = b.dataset.k || null;
+    playoffPicks[gi] = playoffPicks[gi] === k ? null : k;
+    viewPlayoffs();
+  });
+  document.getElementById('pm-reset')?.addEventListener('click', () => { playoffPicks = sc.games.map(() => null); viewPlayoffs(); });
+  $app.querySelectorAll('[data-picks]').forEach(b => b.onclick = () => {
+    playoffPicks = JSON.parse(b.dataset.picks);
+    viewPlayoffs();
+    document.querySelector('.pm')?.scrollIntoView({ behavior: 'smooth' });
+  });
+}
+
+function clinchCards() {
+  const sc = ctx.playoff, mine = myRid();
+  const order = [...ctx.sim].sort((a, b) => a.avgSeed - b.avgSeed).map(r => r.rid);
+  const byRid = Object.fromEntries(ctx.clinch.map(c => [c.rid, c]));
+  const name = (rid) => esc(M.teamById[rid].name);
+  const condText = (c) => c.own ? (c.ownWin ? 'they win' : 'they lose') : `<b>${name(c.winner)}</b> beats ${name(c.loser)}`;
+  const picksFor = (conds) => JSON.stringify(sc.games.map((g, gi) => { const c = conds.find(x => x.gi === gi); return c ? (c.winner === g.a ? 'a' : 'b') : null; }));
+  const line = (cls, mark, conds) => `<li><button class="sc-line ${cls}" data-picks='${picksFor(conds)}'><span class="sc-mark">${mark}</span>
+    <span>${conds.map(condText).join(' <i>and</i> ')}</span></button></li>`;
+  const LABEL = { playoffs: ['Makes the playoffs', 'Eliminated'], bye: ['Gets a bye', 'No bye'], top: ['Gets the #1 seed', 'Not the #1 seed'] };
+  const TITLE = { playoffs: 'Playoff spot', bye: 'First-round bye', top: '#1 seed' };
+
+  return order.map(rid => {
+    const g = byRid[rid].goals;
+    const pill = g.top?.state === 'clinched' ? ['good', 'Clinched the #1 seed']
+      : g.bye?.state === 'clinched' ? ['good', 'Clinched a bye']
+      : g.playoffs?.state === 'clinched' ? ['good', 'Clinched a playoff spot']
+      : g.playoffs?.state === 'eliminated' ? ['bad', 'Eliminated']
+      : ['', `In the hunt · ${pct(g.playoffs.p)}`];
+    const sections = ['playoffs', 'bye', 'top'].filter(k => g[k]?.state === 'alive').map(k => {
+      const x = g[k];
+      return `<div class="sc-goal"><div class="award-label">${TITLE[k]} · ${pct(x.p)}</div><ul>
+        ${x.inIf.map(c => line('in', '✓', c)).join('')}
+        ${x.outIf.map(c => line('out', '✗', c)).join('')}
+        ${x.points ? `<li class="sc-pts"><span class="sc-mark">±</span><span>${x.inIf.length || x.outIf.length ? 'Anything else' : 'Every scenario'}
+          comes down to points for (${pct(x.points.p)} chance then)</span></li>` : ''}
+      </ul><div class="sc-legend"><span>✓ ${LABEL[k][0]}</span><span>✗ ${LABEL[k][1]}</span></div></div>`;
+    }).join('');
+    return `<div class="card sc-card ${rid === mine ? 'mine' : ''}">
+      <div class="sc-top">${teamChip(rid)}<span class="pill ${pill[0]}">${pill[1]}</span></div>
+      ${sections || '<p class="muted" style="margin:8px 0 0">Nothing left to decide here.</p>'}
+    </div>`;
+  }).join('');
 }
